@@ -1,37 +1,14 @@
-# app/main.py
 """
 FastAPI Application Entry Point
-
-This is the main application file that:
-- Creates the FastAPI app instance
-- Configures CORS middleware
-- Configures Audit middleware (automatic request/response logging)
-- Registers all API routers
-- Sets up the authorization middleware
-
-All endpoint logic has been organized into routers:
-- routers/health.py - Health checks
-- routers/auth.py - Authentication & registration
-- routers/admin.py - Admin user management & settings
-- routers/items.py - Item CRUD operations
-- routers/audit.py - Audit log viewing & export
-- routers/examples.py - Authorization pattern examples
-
-AUDIT SYSTEM:
-- Every API request is automatically logged via AuditMiddleware
-- Custom audit logging available via `from app.services.audit import audit`
-- View logs at /api/admin/audit, export via /api/admin/audit/export
-- See app/models/audit.py for full documentation
 """
-
 import io
 import logging
 import os
-
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 
+from app.routers import dashboard
 from .authz import AuthzEngine
 from .core.storage import GCSStorage, LocalStorage, StorageBackend
 from .middleware import AuditMiddleware
@@ -44,27 +21,42 @@ from .routers import (
     items_router,
 )
 from .security import get_current_user, verify_access
+from app.routers.workbench import router as workbench_router, webhooks_router
+
+
+
+
+# 📡 IMPORT NEW LIVE CHANNELS AND SYSTEMS OF RECORD (Using safe relative paths)
+from .routers.policies import router as policies_router
+from .routers.insights import router as insights_router
+from .routers.chat import router as chat_router
+from .routers.data_manager import router as data_manager_router
+
+
+# 🟢 RESTORE WORKBENCH ROUTER HERE!
+from .routers.workbench import router as workbench_router
+
+# 📡 IMPORT THE NEW WEBHOOKS ROUTER
+from .routers.webhooks import router as webhooks_router
+
+from fastapi import FastAPI
+app = FastAPI()
+
+
+
 
 log = logging.getLogger(__name__)
 
-# =============================================================================
-# BASE PATH CONFIGURATION
-# =============================================================================
-
-# Get BASE_PATH from environment (e.g., "/app1" or empty string)
-# This allows the API to be mounted at a subpath
 BASE_PATH = os.getenv("BASE_PATH", "")
 if BASE_PATH and not BASE_PATH.startswith("/"):
     BASE_PATH = f"/{BASE_PATH}"
 if BASE_PATH == "/":
     BASE_PATH = ""
-
 log.info(f"API Base Path: '{BASE_PATH}' (empty means root)")
 
 # =============================================================================
 # APPLICATION SETUP
 # =============================================================================
-
 app = FastAPI(
     title="AutoPilot API",
     description="AI Command Center — Full-stack template with FastAPI, Next.js, and PostgreSQL",
@@ -77,8 +69,6 @@ app = FastAPI(
 # =============================================================================
 # MIDDLEWARE CONFIGURATION
 # =============================================================================
-
-# CORS Middleware
 frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3001")
 cors_origins = [
     frontend_url,
@@ -87,7 +77,6 @@ cors_origins = [
     "http://127.0.0.1:3000",
     "http://127.0.0.1:3001",
 ]
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -96,30 +85,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Audit Middleware - Automatic request/response logging
-# This middleware logs ALL HTTP requests to the database for compliance & debugging.
-# Disable by setting AUDIT_MIDDLEWARE_ENABLED=false in environment.
-# See app/middleware/audit.py for configuration options.
 app.add_middleware(AuditMiddleware)
 
 # =============================================================================
 # API ROUTER WITH AUTHORIZATION
 # =============================================================================
-
-# Create main API router with global authorization middleware
-# The prefix includes BASE_PATH so routes are at {BASE_PATH}/api/...
 api_router = APIRouter(
     prefix=f"{BASE_PATH}/api",
     dependencies=[Depends(verify_access)],
 )
 
-# =============================================================================
-# STORAGE DEPENDENCY
-# =============================================================================
-
-
 def get_storage_dependency() -> StorageBackend:
-    """Get the appropriate storage backend based on environment."""
     backend = os.getenv("STORAGE_BACKEND", "local")
     if backend == "gcs":
         bucket = os.getenv("GCS_BUCKET")
@@ -131,45 +107,31 @@ def get_storage_dependency() -> StorageBackend:
         path = os.getenv("LOCAL_STORAGE_PATH", "./document_storage")
         return LocalStorage(path)
 
-
 # =============================================================================
 # INCLUDE ROUTERS
 # =============================================================================
-
-# Health checks (public)
 api_router.include_router(health_router)
-
-# Authentication & registration
 api_router.include_router(auth_router)
-
-# Admin user management & settings
 api_router.include_router(admin_router)
-
-# Audit logs (admin only)
 api_router.include_router(audit_router)
-
-# Item CRUD operations
 api_router.include_router(items_router)
-
-# Authorization pattern examples
 api_router.include_router(examples_router)
 
+app.include_router(dashboard.router, prefix="/api")
+api_router.include_router(workbench_router, prefix="/workbench", tags=["Workbench"])
+api_router.include_router(webhooks_router, prefix="/webhooks", tags=["Webhooks"])
 
 # =============================================================================
-# FILE STORAGE ENDPOINTS (kept inline for path matching order)
+# FILE STORAGE ENDPOINTS
 # =============================================================================
-
-
 @api_router.get("/files/", tags=["Files"])
 async def list_files(
     prefix: str = "",
     storage: StorageBackend = Depends(get_storage_dependency),
     user: dict = Depends(get_current_user),
 ):
-    """List all files in storage, optionally filtered by prefix."""
     files = await storage.list_files(prefix)
     return {"files": files, "count": len(files)}
-
 
 @api_router.post("/files/{file_path:path}", tags=["Files"])
 async def upload_file(
@@ -178,7 +140,6 @@ async def upload_file(
     storage: StorageBackend = Depends(get_storage_dependency),
     user: dict = Depends(get_current_user),
 ):
-    """Upload a file to storage."""
     content = await file.read()
     url = await storage.save(file_path, content, file.content_type)
     return {
@@ -188,14 +149,12 @@ async def upload_file(
         "size": len(content),
     }
 
-
 @api_router.get("/files/{file_path:path}", tags=["Files"])
 async def download_file(
     file_path: str,
     storage: StorageBackend = Depends(get_storage_dependency),
     user: dict = Depends(get_current_user),
 ):
-    """Download a file from storage."""
     try:
         content, content_type = await storage.load(file_path)
         return StreamingResponse(
@@ -206,33 +165,51 @@ async def download_file(
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="File not found")
 
-
 @api_router.delete("/files/{file_path:path}", tags=["Files"])
 async def delete_file(
     file_path: str,
     storage: StorageBackend = Depends(get_storage_dependency),
     user: dict = Depends(get_current_user),
 ):
-    """Delete a file from storage."""
     await storage.delete(file_path)
     return {"status": "deleted", "path": file_path}
 
-
-# =============================================================================
-# MOUNT ROUTERS TO APP
-# =============================================================================
-
+# Mount template routers to app
 app.include_router(api_router)
 
+# =============================================================================
+# MOUNT DYNAMIC ROUND 2 ROUTERS (Safely mounted to the fully defined app!)
+# =============================================================================
+app.include_router(policies_router)
+app.include_router(insights_router)
+app.include_router(chat_router)
+app.include_router(data_manager_router)
+
+# 🟢 RESTORE AND MOUNT WORKBENCH ROUTER!
+app.include_router(workbench_router)
+
+app.include_router(policies_router, prefix="/api/policies")
+app.include_router(policies_router, prefix="/api/ai/policies")
+app.include_router(workbench_router)
+app.include_router(webhooks_router)  
+
 
 # =============================================================================
-# ROOT ENDPOINT
+# ROOT ENDPOINTS
 # =============================================================================
-
-
 @app.get("/")
+@app.get("/api")
+@app.get("/api/")
+async def api_base_handshake():
+    print("📡 [SUPERVITY] Base handshake ping received on /api!")
+    return {
+        "status": "ok",
+        "message": "AutoPilot Command Center API is live and healthy!"
+    }
+
+
+
 async def root():
-    """Root endpoint - API information."""
     return {
         "name": "AutoPilot API",
         "version": "2.0.0",
@@ -241,13 +218,9 @@ async def root():
         "base_path": BASE_PATH or "/",
     }
 
-
-# Also mount root at BASE_PATH if configured
 if BASE_PATH:
-
     @app.get(BASE_PATH)
     async def base_path_root():
-        """Base path root endpoint - API information."""
         return {
             "name": "AutoPilot API",
             "version": "2.0.0",
